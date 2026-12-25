@@ -1,4 +1,6 @@
 import importlib
+import math
+from array import array
 import os
 import tempfile
 import time
@@ -161,6 +163,26 @@ class StudioTest(unittest.TestCase):
         self.assertAlmostEqual(project['media'][0]['seconds'], .2, delta=.01)
         response = self.client.put('/api/project', json={k: project[k] for k in ('ratio', 'script', 'media', 'captions')})
         self.assertEqual(response.status_code, 200, response.text)
+
+    def test_muted_track_does_not_duck_active_track(self):
+        image = bytes.fromhex('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000b49444154789c636000020000050001a5f645400000000049454e44ae426082')
+        project = self.upload('still.png', image)
+        for index, seconds in enumerate((2, 1)):
+            audio = Path(self.temp.name) / f'audio-{index}.wav'
+            self.studio.run(['ffmpeg', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', f'sine=frequency={440 + index * 100}:duration={seconds}', str(audio)])
+            project = self.upload(audio.name, audio.read_bytes())
+        project['media'][0]['seconds'] = 2
+        project['media'][2]['volume'] = 0
+        self.studio.render(project, self.studio.WORK)
+        # Decode PCM as bytes via subprocess; run() decodes its stdout as text.
+        import subprocess
+        pcm = subprocess.check_output(['ffmpeg', '-v', 'error', '-i', str(Path(self.temp.name) / 'output.mp4'), '-ac', '1', '-ar', '8000', '-f', 's16le', '-'])
+        samples = array('h', pcm)
+        def rms(start):
+            window = samples[int(start * 8000):int((start + .2) * 8000)]
+            return math.sqrt(sum(value * value for value in window) / len(window))
+        self.assertGreater(rms(.4), 100)
+        self.assertAlmostEqual(rms(.4) / rms(1.4), 1, delta=.15)
 
     def test_reject_invalid_inputs(self):
         self.assertEqual(self.client.post('/api/assets', files={'file': ('bad.exe', b'hi')}).status_code, 400)

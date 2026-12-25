@@ -265,7 +265,8 @@ def render(project, folder, preview=False):
             filters.append(f'[{index}:a:0]atrim=0:{item["seconds"]},asetpts=PTS-STARTPTS,'
                            f'volume={item.get("volume", 1)},adelay={delay}:all=1[a{index}]')
         filters.append(''.join(f'[a{i}]' for i in range(1, len(audio_tracks) + 1)) +
-                       f'amix=inputs={len(audio_tracks)}:duration=longest:dropout_transition=0[mix]')
+                       f'amix=inputs={len(audio_tracks)}:duration=longest:dropout_transition=0:normalize=0,'
+                       'alimiter=limit=0.95[mix]')
         cmd += ['-filter_complex', ';'.join(filters), '-map', '[mix]', '-c:a', 'aac', '-b:a', '192k']
     output_path = DATA / ('preview.mp4' if preview else 'output.mp4')
     cmd += ['-t', str(total), '-movflags', '+faststart', str(output_path)]
