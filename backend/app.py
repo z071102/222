@@ -98,9 +98,9 @@ def update_project(body: Update):
             source = old[item['id']].copy()
             seconds = item.get('seconds', source['seconds'])
             maximum = 600 if source['kind'] == 'image' else source.get('source_seconds') or source['seconds']
-            if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0.1 <= seconds <= maximum:
+            if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not (0.01 if source['kind'] == 'audio' else 0.1) <= seconds <= maximum:
                 raise HTTPException(400, '片段时长超出素材范围')
-            source['seconds'] = round(float(seconds), 2)
+            source['seconds'] = round(float(seconds), 3) if source['kind'] == 'audio' else round(float(seconds), 2)
             if source['kind'] == 'audio':
                 start = item.get('start', source.get('start', 0))
                 volume = item.get('volume', source.get('volume', 1))

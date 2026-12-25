@@ -158,9 +158,9 @@ class StudioTest(unittest.TestCase):
 
     def test_short_sound_effect_saves(self):
         short = Path(self.temp.name) / 'short.wav'
-        self.studio.run(['ffmpeg', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'sine=frequency=800:duration=0.2', str(short)])
+        self.studio.run(['ffmpeg', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'sine=frequency=800:duration=0.05', str(short)])
         project = self.upload('short.wav', short.read_bytes())
-        self.assertAlmostEqual(project['media'][0]['seconds'], .2, delta=.01)
+        self.assertAlmostEqual(project['media'][0]['seconds'], .05, delta=.01)
         response = self.client.put('/api/project', json={k: project[k] for k in ('ratio', 'script', 'media', 'captions')})
         self.assertEqual(response.status_code, 200, response.text)
 
