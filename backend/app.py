@@ -37,7 +37,18 @@ def load():
     return json.loads(STATE.read_text(encoding='utf-8'))
 
 
+def output_ready(project):
+    job = project.get('job') or {}
+    return bool((project.get('export_ready') or
+                 (job.get('kind', 'export') == 'export' and job.get('status') == 'done'))
+                and (DATA / 'output.mp4').is_file())
+
+
 def save(project):
+    if project.get('job') is None:
+        project['export_ready'] = False
+        (DATA / 'output.mp4').unlink(missing_ok=True)
+        (DATA / 'preview.mp4').unlink(missing_ok=True)
     temp = STATE.with_suffix('.tmp')
     temp.write_text(json.dumps(project, ensure_ascii=False, indent=2), encoding='utf-8')
     temp.replace(STATE)
@@ -79,7 +90,9 @@ class Transcribe(BaseModel):
 @app.get('/api/project')
 def get_project():
     with LOCK:
-        return load()
+        project = load()
+        project['has_output'] = output_ready(project)
+        return project
 
 
 @app.put('/api/project')
@@ -210,7 +223,7 @@ def make_srt(captions, path):
                             for i, c in enumerate(captions, 1)), encoding='utf-8')
 
 
-def render(project, folder, preview=False):
+def render(project, folder, preview=False, output_path=None):
     clips = [item for item in project['media'] if item['kind'] in ('video', 'image')]
     if not clips:
         raise ValueError('请先导入图片或视频')
@@ -268,7 +281,7 @@ def render(project, folder, preview=False):
                        f'amix=inputs={len(audio_tracks)}:duration=longest:dropout_transition=0:normalize=0,'
                        'alimiter=limit=0.95[mix]')
         cmd += ['-filter_complex', ';'.join(filters), '-map', '[mix]', '-c:a', 'aac', '-b:a', '192k']
-    output_path = DATA / ('preview.mp4' if preview else 'output.mp4')
+    output_path = output_path or DATA / ('preview.mp4' if preview else 'output.mp4')
     cmd += ['-t', str(total), '-movflags', '+faststart', str(output_path)]
     run(cmd, cwd=folder)
 
@@ -277,11 +290,14 @@ def export_worker(project, job_id, preview=False):
     folder = WORK / job_id
     folder.mkdir(exist_ok=True)
     try:
-        render(project, folder, preview=preview)
+        render(project, folder, preview=preview, output_path=folder / 'rendered.mp4')
         with LOCK:
             current = load()
             if (current.get('job') or {}).get('id') == job_id:
+                (folder / 'rendered.mp4').replace(DATA / ('preview.mp4' if preview else 'output.mp4'))
                 current['job'] = {'id': job_id, 'status': 'done', 'kind': 'preview' if preview else 'export'}
+                if not preview:
+                    current['export_ready'] = True
                 save(current)
     except Exception as exc:
         with LOCK:
@@ -305,6 +321,8 @@ def export(preview: bool = False):
         if not EXPORT_LOCK.acquire(blocking=False):
             raise HTTPException(409, '已有导出任务进行中')
         job_id = uuid.uuid4().hex
+        if output_ready(project):
+            project['export_ready'] = True
         project['job'] = {'id': job_id, 'status': 'running', 'kind': 'preview' if preview else 'export'}
         save(project)
         threading.Thread(target=export_worker, args=(project, job_id, preview), daemon=True).start()
@@ -319,8 +337,8 @@ def preview():
 @app.get('/api/output')
 def output():
     with LOCK:
-        job = load().get('job')
-    if not job or job['status'] != 'done' or job.get('kind', 'export') != 'export' or not (DATA / 'output.mp4').exists():
+        ready = output_ready(load())
+    if not ready:
         raise HTTPException(404, '尚无可用视频')
     return FileResponse(DATA / 'output.mp4', media_type='video/mp4')
 

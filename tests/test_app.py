@@ -119,6 +119,29 @@ class StudioTest(unittest.TestCase):
         body['media'][1]['start'] = .4
         self.assertEqual(self.client.put('/api/project', json=body).status_code, 200)
         self.assertEqual(self.client.get('/api/preview').status_code, 404)
+        self.assertEqual(self.client.post('/api/export').status_code, 200)
+        for _ in range(100):
+            state = self.client.get('/api/project').json()['job']
+            if state['status'] != 'running':
+                break
+            time.sleep(.2)
+        self.assertEqual(state['status'], 'done', state)
+        self.assertEqual(self.client.get('/api/output').status_code, 200)
+        self.assertEqual(self.client.post('/api/preview').status_code, 200)
+        self.assertEqual(self.client.get('/api/output').status_code, 200)
+        for _ in range(100):
+            state = self.client.get('/api/project').json()['job']
+            if state['status'] != 'running':
+                break
+            time.sleep(.2)
+        self.assertEqual(state['status'], 'done', state)
+        self.assertTrue(self.client.get('/api/project').json()['has_output'])
+        self.assertEqual(self.client.get('/api/output').status_code, 200)
+        self.assertEqual(self.client.get('/api/preview').status_code, 200)
+        self.assertEqual(self.client.get('/api/project').json()['export_ready'], True)
+        body['media'][1]['start'] = .6
+        self.assertEqual(self.client.put('/api/project', json=body).status_code, 200)
+        self.assertEqual(self.client.get('/api/output').status_code, 404)
 
     def test_video_import_trim_and_square_export(self):
         source = Path(self.temp.name) / 'source.mp4'
