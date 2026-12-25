@@ -154,6 +154,14 @@ class StudioTest(unittest.TestCase):
         self.assertEqual(result.status_code, 200, result.text)
         self.assertEqual(result.json()['captions'], [{'start': 0.0, 'end': 1.5, 'text': '你好'}])
 
+    def test_short_sound_effect_saves(self):
+        short = Path(self.temp.name) / 'short.wav'
+        self.studio.run(['ffmpeg', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'sine=frequency=800:duration=0.2', str(short)])
+        project = self.upload('short.wav', short.read_bytes())
+        self.assertAlmostEqual(project['media'][0]['seconds'], .2, delta=.01)
+        response = self.client.put('/api/project', json={k: project[k] for k in ('ratio', 'script', 'media', 'captions')})
+        self.assertEqual(response.status_code, 200, response.text)
+
     def test_reject_invalid_inputs(self):
         self.assertEqual(self.client.post('/api/assets', files={'file': ('bad.exe', b'hi')}).status_code, 400)
         self.assertEqual(self.client.post('/api/assets', files={'file': ('bad.mp4', b'bad')}).status_code, 400)

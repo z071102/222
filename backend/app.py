@@ -152,13 +152,13 @@ async def upload(file: UploadFile = File(...)):
             probe = run(['ffprobe', '-v', 'error', '-select_streams', f'{stream_kind}:0', '-show_entries', 'stream=codec_name', '-of', 'csv=p=0', str(path)])
             if not probe.stdout.strip():
                 raise ValueError('无有效媒体流')
-            seconds = round(min(duration(path), 600), 2) if kind != 'image' else 4.0
-            if seconds <= 0:
+            seconds = round(min(duration(path), 600), 3) if kind != 'image' else 4.0
+            if seconds < (0.01 if kind == 'audio' else 0.04):
                 raise ValueError('媒体时长无效')
         except (RuntimeError, ValueError):
             raise HTTPException(400, '文件不是有效的媒体文件')
         item = {'id': identifier, 'name': Path(file.filename).name[:120], 'ext': ext,
-                'kind': kind, 'seconds': max(0.5, seconds), 'source_seconds': seconds if kind in ('video', 'audio') else None}
+                'kind': kind, 'seconds': seconds, 'source_seconds': seconds if kind in ('video', 'audio') else None}
         if kind == 'audio':
             item.update(start=0.0, volume=1.0)
         with LOCK:
