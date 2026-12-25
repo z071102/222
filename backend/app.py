@@ -1,7 +1,6 @@
 """Local-first video workstation API. No external paid services."""
 import json
 import os
-import re
 import shutil
 import subprocess
 import threading
@@ -97,11 +96,18 @@ def update_project(body: Update):
         media = []
         for item in body.media:
             source = old[item['id']].copy()
-            if source['kind'] in ('video', 'image'):
-                seconds = item.get('seconds', source['seconds'])
-                if not isinstance(seconds, (int, float)) or not 0.5 <= seconds <= 600 or (source['kind'] == 'video' and seconds > source['source_seconds']):
-                    raise HTTPException(400, '片段时长应为 0.5 至 600 秒')
-                source['seconds'] = round(float(seconds), 2)
+            seconds = item.get('seconds', source['seconds'])
+            maximum = 600 if source['kind'] == 'image' else source.get('source_seconds') or source['seconds']
+            if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0.1 <= seconds <= maximum:
+                raise HTTPException(400, '片段时长超出素材范围')
+            source['seconds'] = round(float(seconds), 2)
+            if source['kind'] == 'audio':
+                start = item.get('start', source.get('start', 0))
+                volume = item.get('volume', source.get('volume', 1))
+                if (isinstance(start, bool) or not isinstance(start, (int, float)) or not 0 <= start <= 3600
+                        or isinstance(volume, bool) or not isinstance(volume, (int, float)) or not 0 <= volume <= 2):
+                    raise HTTPException(400, '音频位置或音量超出范围')
+                source.update(start=round(float(start), 2), volume=round(float(volume), 2))
             media.append(source)
         changes = dict(ratio=body.ratio, script=body.script, captions=[c.model_dump() for c in body.captions], media=media)
         if any(project[key] != value for key, value in changes.items()):
@@ -152,7 +158,9 @@ async def upload(file: UploadFile = File(...)):
         except (RuntimeError, ValueError):
             raise HTTPException(400, '文件不是有效的媒体文件')
         item = {'id': identifier, 'name': Path(file.filename).name[:120], 'ext': ext,
-                'kind': kind, 'seconds': max(0.5, seconds), 'source_seconds': seconds if kind == 'video' else None}
+                'kind': kind, 'seconds': max(0.5, seconds), 'source_seconds': seconds if kind in ('video', 'audio') else None}
+        if kind == 'audio':
+            item.update(start=0.0, volume=1.0)
         with LOCK:
             project = load()
             project['media'].append(item)
@@ -202,11 +210,13 @@ def make_srt(captions, path):
                             for i, c in enumerate(captions, 1)), encoding='utf-8')
 
 
-def render(project, folder):
+def render(project, folder, preview=False):
     clips = [item for item in project['media'] if item['kind'] in ('video', 'image')]
     if not clips:
         raise ValueError('请先导入图片或视频')
     width, height = RATIOS[project['ratio']]
+    if preview:
+        width, height = max(2, width // 4 * 2), max(2, height // 4 * 2)
     # Preserve whole frame and letterbox when aspect ratios differ.
     vf = f'scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=25,format=yuv420p'
     for index, item in enumerate(clips):
@@ -237,10 +247,10 @@ def render(project, folder):
                      '-an', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', 'joined.mp4']
     run(video_cmd, cwd=folder)
     total = sum(c['seconds'] for c in clips) - transition * (len(clips) - 1)
-    audio = next((item for item in project['media'] if item['kind'] == 'audio'), None)
+    audio_tracks = [item for item in project['media'] if item['kind'] == 'audio' and item.get('start', 0) < total]
     cmd = ['ffmpeg', '-y', '-loglevel', 'error', '-i', 'joined.mp4']
-    if audio:
-        cmd += ['-stream_loop', '-1', '-i', str(asset_path(audio))]
+    for item in audio_tracks:
+        cmd += ['-i', str(asset_path(item))]
     captions = [c for c in project['captions'] if c['text'].strip() and c['start'] < total]
     if captions:
         make_srt(captions, folder / 'captions.srt')
@@ -248,27 +258,35 @@ def render(project, folder):
     cmd += ['-map', '0:v', '-c:v', 'libx264' if captions else 'copy']
     if captions:
         cmd += ['-preset', 'veryfast', '-crf', '23']
-    if audio:
-        cmd += ['-map', '1:a:0', '-c:a', 'aac', '-b:a', '192k']
-    cmd += ['-t', str(total), '-movflags', '+faststart', str(DATA / 'output.mp4')]
+    if audio_tracks:
+        filters = []
+        for index, item in enumerate(audio_tracks, 1):
+            delay = round(item.get('start', 0) * 1000)
+            filters.append(f'[{index}:a:0]atrim=0:{item["seconds"]},asetpts=PTS-STARTPTS,'
+                           f'volume={item.get("volume", 1)},adelay={delay}:all=1[a{index}]')
+        filters.append(''.join(f'[a{i}]' for i in range(1, len(audio_tracks) + 1)) +
+                       f'amix=inputs={len(audio_tracks)}:duration=longest:dropout_transition=0[mix]')
+        cmd += ['-filter_complex', ';'.join(filters), '-map', '[mix]', '-c:a', 'aac', '-b:a', '192k']
+    output_path = DATA / ('preview.mp4' if preview else 'output.mp4')
+    cmd += ['-t', str(total), '-movflags', '+faststart', str(output_path)]
     run(cmd, cwd=folder)
 
 
-def export_worker(project, job_id):
+def export_worker(project, job_id, preview=False):
     folder = WORK / job_id
     folder.mkdir(exist_ok=True)
     try:
-        render(project, folder)
+        render(project, folder, preview=preview)
         with LOCK:
             current = load()
             if (current.get('job') or {}).get('id') == job_id:
-                current['job'] = {'id': job_id, 'status': 'done'}
+                current['job'] = {'id': job_id, 'status': 'done', 'kind': 'preview' if preview else 'export'}
                 save(current)
     except Exception as exc:
         with LOCK:
             current = load()
             if (current.get('job') or {}).get('id') == job_id:
-                current['job'] = {'id': job_id, 'status': 'error', 'message': str(exc)[-1000:]}
+                current['job'] = {'id': job_id, 'status': 'error', 'kind': 'preview' if preview else 'export', 'message': str(exc)[-1000:]}
                 save(current)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
@@ -276,7 +294,7 @@ def export_worker(project, job_id):
 
 
 @app.post('/api/export')
-def export():
+def export(preview: bool = False):
     with LOCK:
         project = load()
         if (project.get('job') or {}).get('status') == 'running':
@@ -286,19 +304,32 @@ def export():
         if not EXPORT_LOCK.acquire(blocking=False):
             raise HTTPException(409, '已有导出任务进行中')
         job_id = uuid.uuid4().hex
-        project['job'] = {'id': job_id, 'status': 'running'}
+        project['job'] = {'id': job_id, 'status': 'running', 'kind': 'preview' if preview else 'export'}
         save(project)
-        threading.Thread(target=export_worker, args=(project, job_id), daemon=True).start()
+        threading.Thread(target=export_worker, args=(project, job_id, preview), daemon=True).start()
         return project['job']
+
+
+@app.post('/api/preview')
+def preview():
+    return export(preview=True)
 
 
 @app.get('/api/output')
 def output():
     with LOCK:
         job = load().get('job')
-    if not job or job['status'] != 'done' or not (DATA / 'output.mp4').exists():
+    if not job or job['status'] != 'done' or job.get('kind', 'export') != 'export' or not (DATA / 'output.mp4').exists():
         raise HTTPException(404, '尚无可用视频')
     return FileResponse(DATA / 'output.mp4', media_type='video/mp4')
+
+
+@app.get('/api/preview')
+def preview_video():
+    job = load().get('job')
+    if not job or job['status'] != 'done' or job.get('kind') != 'preview' or not (DATA / 'preview.mp4').exists():
+        raise HTTPException(404, '尚无可用预览')
+    return FileResponse(DATA / 'preview.mp4', media_type='video/mp4')
 
 
 @app.post('/api/transcribe')
@@ -315,7 +346,14 @@ def transcribe(body: Transcribe):
     try:
         model = WhisperModel(os.environ.get('STUDIO_WHISPER_MODEL', 'small'), device='cpu', compute_type='int8')
         segments, _ = model.transcribe(str(asset_path(source)), language='zh', vad_filter=True)
-        captions = [{'start': round(s.start, 2), 'end': round(s.end, 2), 'text': s.text.strip()} for s in segments]
+        offset = source.get('start', 0) if source['kind'] == 'audio' else 0
+        if source['kind'] == 'video':
+            visuals = [i for i in project['media'] if i['kind'] in ('image', 'video')]
+            index = next(n for n, item in enumerate(visuals) if item['id'] == source['id'])
+            transition = min(.4, min(i['seconds'] for i in visuals) / 3) if len(visuals) > 1 else 0
+            offset = sum(i['seconds'] for i in visuals[:index]) - transition * index
+        captions = [{'start': round(s.start + offset, 2), 'end': round(s.end + offset, 2), 'text': s.text.strip()}
+                    for s in segments if s.start < source['seconds']]
     except Exception as exc:
         raise HTTPException(500, f'语音识别失败：{exc}')
     with LOCK:
@@ -347,7 +385,8 @@ def voice():
             raise ValueError('语音文件为空')
     except Exception as exc:
         raise HTTPException(500, f'本地配音失败，请确认已安装系统语音引擎：{exc}')
-    item = {'id': path.stem, 'name': '本地配音.wav', 'ext': '.wav', 'kind': 'audio', 'seconds': seconds}
+    item = {'id': path.stem, 'name': '本地配音.wav', 'ext': '.wav', 'kind': 'audio', 'seconds': seconds,
+            'source_seconds': seconds, 'start': 0.0, 'volume': 1.0}
     with LOCK:
         project = load()
         project['media'].insert(0, item)

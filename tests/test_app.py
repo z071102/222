@@ -83,6 +83,41 @@ class StudioTest(unittest.TestCase):
         self.assertIn('audio', streams)
         self.assertIn('video', streams)
 
+    def test_multitrack_audio_and_composited_preview(self):
+        image = bytes.fromhex('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000b49444154789c636000020000050001a5f645400000000049454e44ae426082')
+        project = self.upload('frame.png', image)
+        for index, hz in enumerate((220, 440)):
+            path = Path(self.temp.name) / f'tone-{index}.wav'
+            self.studio.run(['ffmpeg', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', f'sine=frequency={hz}:duration=1.5', str(path)])
+            project = self.upload(path.name, path.read_bytes())
+        project['media'][0]['seconds'] = 2
+        project['media'][1].update(start=.2, seconds=.8, volume=.5)
+        project['media'][2].update(start=.8, seconds=1, volume=.8)
+        body = {k: project[k] for k in ('ratio', 'script', 'media', 'captions')}
+        self.assertEqual(self.client.put('/api/project', json=body).status_code, 200)
+        bad = {**body, 'media': [*body['media'][:1], {**body['media'][1], 'volume': 3}, body['media'][2]]}
+        self.assertEqual(self.client.put('/api/project', json=bad).status_code, 400)
+        job = self.client.post('/api/preview')
+        self.assertEqual(job.status_code, 200, job.text)
+        self.assertEqual(job.json()['kind'], 'preview')
+        for _ in range(100):
+            state = self.client.get('/api/project').json()['job']
+            if state['status'] != 'running':
+                break
+            time.sleep(.2)
+        self.assertEqual(state['status'], 'done', state)
+        self.assertEqual(self.client.get('/api/output').status_code, 404)
+        self.assertEqual(self.client.get('/api/preview').status_code, 200)
+        result = Path(self.temp.name) / 'preview.mp4'
+        dimensions = self.studio.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', str(result)]).stdout.strip()
+        self.assertEqual(dimensions, '90,160')
+        self.assertAlmostEqual(self.studio.duration(result), 2, delta=.1)
+        streams = self.studio.run(['ffprobe', '-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', str(result)]).stdout
+        self.assertIn('audio', streams)
+        body['media'][1]['start'] = .4
+        self.assertEqual(self.client.put('/api/project', json=body).status_code, 200)
+        self.assertEqual(self.client.get('/api/preview').status_code, 404)
+
     def test_video_import_trim_and_square_export(self):
         source = Path(self.temp.name) / 'source.mp4'
         self.studio.run(['ffmpeg', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=25:d=1.2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', str(source)])
